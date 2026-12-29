@@ -848,6 +848,17 @@ class GithubConnector(
             repo_full_name=issue.repo_full_name, number=issue.number
         )
 
+    def _repository_exists(self, repo_id: int) -> bool:
+        """False when GitHub answers 404 for the repository id (deleted, or
+        access removed). Other errors raise."""
+        try:
+            self.source_operations.get_repository_by_id(repo_id=repo_id)
+        except GitHubApiError as e:
+            if e.status_code == 404:
+                return False
+            raise
+        return True
+
     def _resolve_branch(self, repo: GitHubRepository) -> str:
         return self.branch or repo.default_branch or ""
 
@@ -888,6 +899,16 @@ class GithubConnector(
             sleep_after_rate_limit_exception(self.source_operations)
             return self._list_indexable_files(repo, attempt_num + 1)
         except GitHubApiError as e:
+            if e.status_code == 404 and not self._repository_exists(repo.id):
+                # The repository was deleted after this run listed it. Raising
+                # would fail every run resumed from this checkpoint the same
+                # way; skip its files so the run moves on.
+                logger.warning(
+                    "Skipping files for repo %s: it was deleted or access to "
+                    "it was removed after this run listed it",
+                    repo.full_name,
+                )
+                return [], False
             if e.status_code == 404 and self.branch:
                 raise ConnectorValidationError(
                     f"Branch '{self.branch}' not found in repository "
@@ -1307,12 +1328,11 @@ class GithubConnector(
             if has_more_file_batches:
                 return checkpoint
 
-        checkpoint.has_more = len(checkpoint.cached_repo_ids) > 0
-        if checkpoint.cached_repo_ids:
-            next_id = checkpoint.cached_repo_ids.pop()
-            next_repo = source_operations.get_repository_by_id(repo_id=next_id)
+        next_repo = self._pop_next_existing_repository(checkpoint.cached_repo_ids)
+        checkpoint.has_more = next_repo is not None
+        if next_repo is not None:
             checkpoint.cached_repo = SerializedRepository(
-                id=next_id,
+                id=next_repo.id,
                 raw_data=next_repo.raw_data,
             )
             checkpoint.stage = GithubConnectorStage.PRS
@@ -1328,6 +1348,33 @@ class GithubConnector(
             logger.info("No more repos remaining")
 
         return checkpoint
+
+    def _pop_next_existing_repository(
+        self, repo_ids: list[int]
+    ) -> GitHubRepository | None:
+        """Pops ids off the end of ``repo_ids`` until one names a repository
+        GitHub still serves, and returns it; None once the list is empty.
+
+        The ids are listed once, when a run starts, and a failed run resumes
+        from its checkpoint. A repository deleted after that (or deleted and
+        recreated, which gives it a new id) answers 404. Raising it would fail
+        every run resumed from that checkpoint the same way, and indexing
+        stops until 50 attempts in a row fail without progress and the
+        checkpoint is ignored. Skip it instead: the run finishes, and the next
+        run lists the current repositories again."""
+        while repo_ids:
+            repo_id = repo_ids.pop()
+            try:
+                return self.source_operations.get_repository_by_id(repo_id=repo_id)
+            except GitHubApiError as e:
+                if e.status_code != 404:
+                    raise
+                logger.warning(
+                    "Skipping repository id %s: GitHub answers 404, so it was "
+                    "deleted or access to it was removed after this run listed it",
+                    repo_id,
+                )
+        return None
 
     def _load_from_checkpoint(
         self,

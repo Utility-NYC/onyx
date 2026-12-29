@@ -678,3 +678,87 @@ def test_the_profile_cache_starts_over_when_full(
     # "c" fills the cache past its size, so "a" is read again.
     assert mock_source_operations.get_user.call_count == 4
     assert len(github_connector._user_cache) == 2
+
+
+def test_resumed_run_skips_a_repository_deleted_after_listing(
+    build_github_connector: Callable[..., GithubConnector],
+    mock_source_operations: MagicMock,
+    create_repo: Callable[..., GitHubRepository],
+) -> None:
+    """A run lists repository ids once and resumes from its checkpoint after a
+    failure. A repository deleted (or deleted and recreated, with a new id)
+    after the listing answers 404; it is skipped so the run can finish,
+    instead of failing every resumed run the same way."""
+    done = create_repo(name="done", repo_id=1)
+    live = create_repo(name="live", repo_id=2)
+    github_connector = build_github_connector(repositories="")
+
+    def get_repository_by_id(*, repo_id: int) -> GitHubRepository:
+        if repo_id == live.id:
+            return live
+        raise _api_error(404, "Not Found")
+
+    mock_source_operations.get_repository_by_id.side_effect = get_repository_by_id
+    checkpoint = github_connector.build_dummy_checkpoint()
+    checkpoint.cached_repo = _serialized(done)
+    checkpoint.cached_repo_ids = [live.id, 3]
+    checkpoint.stage = GithubConnectorStage.PRS
+
+    outputs = load_everything_from_checkpoint_connector_from_checkpoint(
+        github_connector, 0, time.time(), checkpoint
+    )
+
+    assert outputs[-1].next_checkpoint.has_more is False
+    assert [
+        call.kwargs["repo_id"]
+        for call in mock_source_operations.get_repository_by_id.call_args_list
+    ] == [3, live.id]
+    listed = [
+        call.kwargs["repo_full_name"]
+        for call in mock_source_operations.list_pull_requests.call_args_list
+    ]
+    assert live.full_name in listed
+
+
+def test_resumed_run_finishes_when_every_remaining_repository_is_deleted(
+    build_github_connector: Callable[..., GithubConnector],
+    mock_source_operations: MagicMock,
+    create_repo: Callable[..., GitHubRepository],
+) -> None:
+    github_connector = build_github_connector(repositories="")
+    mock_source_operations.get_repository_by_id.side_effect = _api_error(
+        404, "Not Found"
+    )
+    checkpoint = github_connector.build_dummy_checkpoint()
+    checkpoint.cached_repo = _serialized(create_repo(name="done", repo_id=1))
+    checkpoint.cached_repo_ids = [2, 3]
+    checkpoint.stage = GithubConnectorStage.PRS
+
+    outputs = load_everything_from_checkpoint_connector_from_checkpoint(
+        github_connector, 0, time.time(), checkpoint
+    )
+
+    assert outputs[-1].next_checkpoint.has_more is False
+    assert outputs[-1].next_checkpoint.cached_repo_ids == []
+
+
+@pytest.mark.parametrize("status", [401, 403, 500])
+def test_other_errors_reading_the_next_repository_still_fail_the_run(
+    build_github_connector: Callable[..., GithubConnector],
+    mock_source_operations: MagicMock,
+    create_repo: Callable[..., GitHubRepository],
+    status: int,
+) -> None:
+    github_connector = build_github_connector(repositories="")
+    mock_source_operations.get_repository_by_id.side_effect = _api_error(
+        status, "error"
+    )
+    checkpoint = github_connector.build_dummy_checkpoint()
+    checkpoint.cached_repo = _serialized(create_repo(name="done", repo_id=1))
+    checkpoint.cached_repo_ids = [2]
+    checkpoint.stage = GithubConnectorStage.PRS
+
+    with pytest.raises(GitHubApiError):
+        load_everything_from_checkpoint_connector_from_checkpoint(
+            github_connector, 0, time.time(), checkpoint
+        )

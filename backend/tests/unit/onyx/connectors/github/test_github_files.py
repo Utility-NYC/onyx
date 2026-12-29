@@ -450,6 +450,40 @@ def test_nonexistent_branch_raises_clear_error(
         connector._list_indexable_files(repo)
 
 
+def test_files_of_a_repository_deleted_mid_run_are_skipped(
+    build_files_connector: Callable[..., GithubConnector],
+    mock_source_operations: MagicMock,
+    serve_files: Callable[..., GitHubRepository],
+) -> None:
+    """The repository being indexed was deleted after the run listed it: its
+    tree and its id both answer 404. Raising would fail every run resumed
+    from this checkpoint, so its files are skipped."""
+    connector = build_files_connector()
+    repo = serve_files({})
+    not_found = GitHubApiError("404", status_code=404, github_message="Not Found")
+    mock_source_operations.get_git_tree.side_effect = not_found
+    mock_source_operations.get_repository_by_id.side_effect = not_found
+
+    assert connector._list_indexable_files(repo) == ([], False)
+    mock_source_operations.get_repository_by_id.assert_called_once_with(repo_id=repo.id)
+
+
+def test_tree_404_on_a_repository_that_still_exists_raises(
+    build_files_connector: Callable[..., GithubConnector],
+    mock_source_operations: MagicMock,
+    serve_files: Callable[..., GitHubRepository],
+) -> None:
+    connector = build_files_connector()
+    repo = serve_files({})
+    mock_source_operations.get_git_tree.side_effect = GitHubApiError(
+        "404", status_code=404, github_message="Not Found"
+    )
+    mock_source_operations.get_repository_by_id.return_value = repo
+
+    with pytest.raises(GitHubApiError):
+        connector._list_indexable_files(repo)
+
+
 def test_prs_disabled_404_does_not_crash_files(
     build_github_connector: Callable[..., GithubConnector],
     mock_source_operations: MagicMock,
